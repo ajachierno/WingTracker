@@ -10,6 +10,16 @@ CONF_SCAN_INTERVAL = "scan_interval"  # legacy single interval (read for back-co
 CONF_EMAIL_INTERVAL = "email_scan_interval"
 CONF_LIVE_INTERVAL = "live_scan_interval"
 
+# Which deliveries to track: zone entity ids, or [ZONES_ALL].
+CONF_ZONES = "delivery_zones"
+CONF_MATCH_DISTANCE = "match_distance"
+ZONES_ALL = "all"
+ALL_LABEL = "All addresses"
+SEVERAL_LABEL = "Several zones"
+# How far (metres) a drop-off point may be from a zone's center and still count
+# as that zone. A zone with a larger radius uses its own radius.
+DEFAULT_MATCH_DISTANCE = 150
+
 DEFAULT_PORT = 993
 DEFAULT_FOLDER = "INBOX"
 # Substring matched against the From header. Wing order receipts are sent from
@@ -35,4 +45,9 @@ ACTIVE_STATUSES = frozenset(
 
 EVENT_STATUS_CHANGED = "wing_delivery_status_changed"
 
-PLATFORMS = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.DEVICE_TRACKER]
+PLATFORMS = [
+    Platform.SENSOR,
+    Platform.BINARY_SENSOR,
+    Platform.DEVICE_TRACKER,
+    Platform.SELECT,
+]

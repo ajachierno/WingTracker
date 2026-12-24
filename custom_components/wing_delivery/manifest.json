@@ -3,10 +3,11 @@
   "name": "Wing Delivery",
   "codeowners": ["@ajachierno"],
   "config_flow": true,
+  "dependencies": ["zone"],
   "documentation": "https://github.com/ajachierno/WingTracker",
   "integration_type": "service",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/ajachierno/WingTracker/issues",
   "requirements": [],
-  "version": "0.8.0"
+  "version": "0.9.0"
 }

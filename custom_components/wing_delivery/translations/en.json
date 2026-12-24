@@ -12,11 +12,13 @@
           "folder": "Mailbox folder",
           "sender": "Wing sender filter",
           "email_scan_interval": "New-order email check interval (seconds)",
-          "live_scan_interval": "Live tracking update interval (seconds)"
+          "live_scan_interval": "Live tracking update interval (seconds)",
+          "delivery_zones": "Track deliveries to"
         },
         "data_description": {
           "email_scan_interval": "How often to check your mailbox for a new Wing order. Slower is fine — orders are infrequent (default 120).",
-          "live_scan_interval": "How often to refresh the ETA and the drone's map position while a delivery is in the air. Lower is smoother; your mailbox is still only checked at the interval above, so this doesn't hit email more often (default 20)."
+          "live_scan_interval": "How often to refresh the ETA and the drone's map position while a delivery is in the air. Lower is smoother; your mailbox is still only checked at the interval above, so this doesn't hit email more often (default 20).",
+          "delivery_zones": "Tick All addresses, or the Home Assistant zones whose deliveries you want. Zones are managed under Settings > Areas, labels & zones."
         }
       },
       "reauth_confirm": {
@@ -29,7 +31,8 @@
     },
     "error": {
       "cannot_connect": "Could not connect to the mailbox. Check the host and port, and that the server presents a valid TLS certificate.",
-      "invalid_auth": "The mailbox rejected the username or password. If you use Gmail with 2-Step Verification, you must use an app password (myaccount.google.com/apppasswords), not your normal password."
+      "invalid_auth": "The mailbox rejected the username or password. If you use Gmail with 2-Step Verification, you must use an app password (myaccount.google.com/apppasswords), not your normal password.",
+      "no_zone": "Choose All addresses or at least one zone."
     },
     "abort": {
       "already_configured": "This mailbox is already configured.",
@@ -41,14 +44,27 @@
       "init": {
         "title": "Wing Delivery options",
         "data": {
+          "delivery_zones": "Track deliveries to",
+          "match_distance": "Match distance (meters)",
           "email_scan_interval": "New-order email check interval (seconds)",
           "live_scan_interval": "Live tracking update interval (seconds)"
         },
         "data_description": {
+          "delivery_zones": "Tick All addresses, or the Home Assistant zones whose deliveries you want. Zones are managed under Settings > Areas, labels & zones.",
+          "match_distance": "How far a drop-off point can be from a zone's center and still count. A zone with a larger radius uses its own radius (default 150).",
           "email_scan_interval": "How often to check your mailbox for a new Wing order.",
           "live_scan_interval": "How often to refresh the ETA and drone map position during an active delivery."
         }
       }
+    },
+    "error": {
+      "no_zone": "Choose All addresses or at least one zone."
+    }
+  },
+  "issues": {
+    "zone_missing": {
+      "title": "Wing Delivery is set to a zone that no longer exists",
+      "description": "These zones were removed: {zones}. Deliveries to them can't be matched. Pick another zone with the Wing Delivery Zone dropdown or the integration's Configure button."
     }
   }
 }

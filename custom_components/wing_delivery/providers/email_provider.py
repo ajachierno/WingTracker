@@ -4,10 +4,13 @@ from __future__ import annotations
 import email
 import imaplib
 import re
+from datetime import datetime, timedelta, timezone
 from email.message import Message
 from email.utils import parsedate_to_datetime
+from html import unescape
 
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 from homeassistant.util.ssl import client_context
 
 from ..const import (
@@ -57,6 +60,24 @@ _TRACK_URL_RE = re.compile(
 )
 # Token param is `trackingId` on real Wing links; `token` kept as a fallback.
 _TOKEN_RE = re.compile(r"[?&](?:trackingId|token)=([A-Za-z0-9_\-]+)", re.IGNORECASE)
+
+# Drop-off point. Wing puts it only in the HTML part: in the static map image
+# (`markers=color:...%7C<lat>,<lng>`) and in the support link (`lat=..&lng=..`).
+_NUM = r"(-?\d{1,3}(?:\.\d+)?)"
+_MAP_MARKER_RE = re.compile(
+    rf"markers=[^\s\"'<>&]*?(?:%7C|\|){_NUM}(?:,|%2C){_NUM}", re.IGNORECASE
+)
+_LAT_LNG_RE = re.compile(rf"[?&]lat={_NUM}&lng={_NUM}", re.IGNORECASE)
+
+# Drone deliveries take minutes, so an older receipt is never a live order.
+MAX_RECEIPT_AGE = timedelta(hours=24)
+# Upper bound on messages downloaded per mailbox check.
+MAX_RECEIPTS = 10
+# IMAP dates need English month names whatever the system locale is.
+_MONTHS = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
 
 
 def _part_text(msg: Message, content_type: str) -> str:
@@ -110,6 +131,37 @@ def _extract_items(plain: str) -> list[str]:
     return items
 
 
+def _extract_location(html: str) -> tuple[float | None, float | None]:
+    """Drop-off (latitude, longitude) from a receipt's HTML, or (None, None)."""
+    text = unescape(html)
+    for pattern in (_MAP_MARKER_RE, _LAT_LNG_RE):
+        if (m := pattern.search(text)) is None:
+            continue
+        latitude, longitude = float(m.group(1)), float(m.group(2))
+        if (
+            abs(latitude) <= 90
+            and abs(longitude) <= 180
+            and (latitude, longitude) != (0, 0)
+        ):
+            return latitude, longitude
+    return None, None
+
+
+def order_age(order: EmailOrder, now: datetime) -> timedelta | None:
+    """How old the receipt is, or None when it carries no date."""
+    sent = order.last_update
+    if sent is None:
+        return None
+    if sent.tzinfo is None:
+        sent = sent.replace(tzinfo=timezone.utc)
+    return now - sent
+
+
+def _is_recent(order: EmailOrder, now: datetime) -> bool:
+    age = order_age(order, now)
+    return age is None or age <= MAX_RECEIPT_AGE
+
+
 def parse_email(raw: bytes) -> EmailOrder | None:
     """Parse a raw RFC822 message into an EmailOrder, or None if not a Wing order."""
     msg = email.message_from_bytes(raw)
@@ -140,6 +192,8 @@ def parse_email(raw: bytes) -> EmailOrder | None:
         except (TypeError, ValueError):
             last_update = None
 
+    latitude, longitude = _extract_location(html)
+
     return EmailOrder(
         order_id=order_id,
         status=status,
@@ -147,6 +201,8 @@ def parse_email(raw: bytes) -> EmailOrder | None:
         tracking_token=tracking_token,
         last_update=last_update,
         items=_extract_items(plain),
+        latitude=latitude,
+        longitude=longitude,
     )
 
 
@@ -155,7 +211,7 @@ class InvalidAuth(Exception):
 
 
 class EmailProvider:
-    """Fetch the most recent Wing order email over IMAP."""
+    """Fetch recent Wing order emails over IMAP."""
 
     def __init__(
         self,
@@ -173,9 +229,9 @@ class EmailProvider:
         self._folder = folder
         self._sender = sender
 
-    async def async_fetch_latest(self, hass: HomeAssistant) -> EmailOrder | None:
-        """Return the newest Wing order email as an EmailOrder, or None."""
-        return await hass.async_add_executor_job(self._fetch_latest)
+    async def async_fetch_recent(self, hass: HomeAssistant) -> list[EmailOrder]:
+        """Return recent Wing orders, newest first."""
+        return await hass.async_add_executor_job(self._fetch_recent)
 
     def _connect(self) -> imaplib.IMAP4_SSL:
         """Open a certificate-verified IMAP connection and log in.
@@ -196,23 +252,37 @@ class EmailProvider:
             raise
         return client
 
-    def _fetch_latest(self) -> EmailOrder | None:
+    def _fetch_recent(self) -> list[EmailOrder]:
+        now = dt_util.utcnow()
+        # SINCE only has day precision in the server's time zone, so ask for an
+        # extra day and apply the exact age limit below.
+        since = now - MAX_RECEIPT_AGE - timedelta(days=1)
+        since_arg = f"{since.day:02d}-{_MONTHS[since.month - 1]}-{since.year}"
+        orders: list[EmailOrder] = []
+        seen: set[str | None] = set()
         client = self._connect()
         try:
             client.select(self._folder, readonly=True)
-            typ, data = client.search(None, "FROM", f'"{self._sender}"')
+            typ, data = client.search(
+                None, "FROM", f'"{self._sender}"', "SINCE", since_arg
+            )
             if typ != "OK" or not data or not data[0]:
-                return None
-            ids = data[0].split()
+                return orders
+            ids = data[0].split()[-MAX_RECEIPTS:]
             for msg_id in reversed(ids):  # newest first
                 typ, msg_data = client.fetch(msg_id, "(RFC822)")
                 if typ != "OK" or not msg_data or not msg_data[0]:
                     continue
                 raw = msg_data[0][1]
                 order = parse_email(raw)
-                if order is not None:
-                    return order
-            return None
+                if (
+                    order is not None
+                    and order.order_id not in seen
+                    and _is_recent(order, now)
+                ):
+                    seen.add(order.order_id)
+                    orders.append(order)
+            return orders
         finally:
             _logout(client)
 

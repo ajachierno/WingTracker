@@ -99,6 +99,7 @@ def parse_tracking(payload: dict[str, Any]) -> LiveTracking:
       order.packages[].packageState        -> status (IN_TRANSIT/DELIVERED/...)
       packageMetrics[id].estimatedPackageDeliveryTime (ISO) -> eta_minutes
       packageMetrics[id].aircraftTelemetry.aircraftLocation.{latitude,longitude} -> position
+      destinationLatlng.{latitude,longitude} -> drop-off point (zone matching)
     Uses the first package in the order. Missing data yields None, never guesses.
     """
     order = payload.get("order") or {}
@@ -124,6 +125,7 @@ def parse_tracking(payload: dict[str, Any]) -> LiveTracking:
     location = (pkg_metrics.get("aircraftTelemetry") or {}).get(
         "aircraftLocation"
     ) or {}
+    destination = payload.get("destinationLatlng") or {}
 
     return LiveTracking(
         status=status,
@@ -131,6 +133,8 @@ def parse_tracking(payload: dict[str, Any]) -> LiveTracking:
         latitude=_as_float(location.get("latitude")),
         longitude=_as_float(location.get("longitude")),
         updated_at=dt_util.utcnow(),
+        destination_latitude=_as_float(destination.get("latitude")),
+        destination_longitude=_as_float(destination.get("longitude")),
     )
 
 

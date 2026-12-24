@@ -9,6 +9,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import ACTIVE_STATUSES, DOMAIN
 from .coordinator import WingDeliveryCoordinator
+from .entity import service_device
 
 
 async def async_setup_entry(
@@ -29,6 +30,7 @@ class WingActiveBinarySensor(
     def __init__(self, coordinator, entry_id: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{entry_id}_active"
+        self._attr_device_info = service_device(entry_id)
 
     @property
     def is_on(self) -> bool:

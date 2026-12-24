@@ -17,6 +17,9 @@ class EmailOrder:
     tracking_token: str | None
     last_update: datetime | None
     items: list[str] = field(default_factory=list)
+    # Drop-off point. Private: used for zone matching only, never exposed.
+    latitude: float | None = None
+    longitude: float | None = None
 
 
 @dataclass(slots=True)
@@ -28,6 +31,9 @@ class LiveTracking:
     latitude: float | None
     longitude: float | None
     updated_at: datetime | None
+    # Drop-off point. Private: used for zone matching only, never exposed.
+    destination_latitude: float | None = None
+    destination_longitude: float | None = None
 
 
 @dataclass(slots=True)
@@ -42,6 +48,7 @@ class WingDeliveryData:
     tracking_url: str | None
     last_update: datetime | None
     items: list[str] = field(default_factory=list)
+    delivery_zone: str | None = None  # name of the zone the order is going to
 
     @classmethod
     def empty(cls) -> "WingDeliveryData":

@@ -40,6 +40,30 @@ interval, so a fast live interval doesn't hammer Gmail. Set the email interval
 high (checking for orders is infrequent) and the live interval low (say 15–30s)
 for a smooth-moving map without extra email logins.
 
+### Choosing which address to track
+
+If you order to more than one address from the same Wing account, choose which
+deliveries this Home Assistant follows. Addresses are your Home Assistant zones,
+so add a zone for each one (Settings > Areas, labels & zones).
+
+- **Quick change:** `select.wing_delivery_zone`, on the integration's Wing device
+  page. Pick All addresses or any one zone.
+- **Several zones, or the match distance:** the integration's Configure button. A
+  drop-off point counts as a zone when it is inside the zone's radius or within
+  the match distance (default 150 meters), whichever is larger.
+
+The list always shows your current zones, including ones you add, rename or remove
+later. If you remove a zone you were tracking, nothing is tracked in its place;
+Home Assistant shows a repair notice until you pick another one.
+
+The default is All addresses. Orders to other addresses are skipped, so a newer
+order going somewhere else doesn't hide one that's on its way to you. If two
+orders to tracked addresses overlap, only the newest is shown.
+
+Wing's receipts contain the drop-off coordinates but no street address. The
+integration uses them only to find the matching zone and never writes them to
+entity state, events, or the logs. Receipts older than 24 hours are ignored.
+
 ### Gmail app password
 
 If your Gmail account has 2-Step Verification enabled, Gmail blocks your normal
@@ -63,10 +87,12 @@ provider-specific password as appropriate.
 - `sensor.wing_delivery_eta` - minutes to arrival (live deliveries)
 - `binary_sensor.wing_delivery_active` - a delivery is in progress
 - `device_tracker.wing_drone` - drone position on the map (live deliveries)
+- `select.wing_delivery_zone` - which address to track
 
 The `sensor.wing_delivery_status` entity also exposes attributes: `order_id`,
-`items` (the ordered item names, parsed from the receipt email), and
-`last_update`. In practice Wing goes straight from `en_route` to `delivered`,
+`items` (the ordered item names, parsed from the receipt email),
+`last_update`, and `delivery_zone` (the name of the zone the order is going to,
+if any; also included in the event below). In practice Wing goes straight from `en_route` to `delivered`,
 so the `arriving` state is rarely (if ever) emitted.
 
 The order's tracking link is deliberately not exposed. Its `trackingId` is a
