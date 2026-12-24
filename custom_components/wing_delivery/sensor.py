@@ -58,6 +58,8 @@ class WingStatusSensor(_BaseEntity, SensorEntity):
             "items": data.items,
             "last_update": data.last_update,
             "delivery_zone": data.delivery_zone,
+            "drone": data.drone,
+            "drones": data.drones,
         }
 
 

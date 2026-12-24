@@ -92,8 +92,21 @@ provider-specific password as appropriate.
 The `sensor.wing_delivery_status` entity also exposes attributes: `order_id`,
 `items` (the ordered item names, parsed from the receipt email),
 `last_update`, and `delivery_zone` (the name of the zone the order is going to,
-if any; also included in the event below). In practice Wing goes straight from `en_route` to `delivered`,
+if any; also included in the event below). `drone` and `drones` say which drone is
+being shown and how many the order takes. In practice Wing goes straight from `en_route` to `delivered`,
 so the `arriving` state is rarely (if ever) emitted.
+
+### Orders on more than one drone
+
+Wing splits a larger order into packages and flies each on its own drone. The
+entities follow one drone at a time. When it delivers, the status stays
+`delivered` for 30 seconds, then everything switches to the next drone. `items`
+lists what the drone being shown is carrying. The entities clear five minutes
+after the last delivery.
+
+`order_id` is the same for every drone in an order. If an automation remembers
+the last order to avoid repeating itself, have it remember `order_id` and `drone`
+together, or it will skip the second drone.
 
 The order's tracking link is deliberately not exposed. Its `trackingId` is a
 private token that grants access to the drone's live position and your delivery

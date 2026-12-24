@@ -34,4 +34,5 @@ class WingActiveBinarySensor(
 
     @property
     def is_on(self) -> bool:
-        return self.coordinator.data.status in ACTIVE_STATUSES
+        data = self.coordinator.data
+        return data.status in ACTIVE_STATUSES or data.more_to_come

@@ -25,10 +25,11 @@ from .const import (
     STATUS_NONE,
     ZONES_ALL,
 )
+from .drones import DroneFollower
 from .models import EmailOrder, LiveTracking, WingDeliveryData
 from .providers.email_provider import EmailProvider, InvalidAuth, order_age
 from .providers.tracking_provider import TrackingProvider
-from .state import MODE_GRACE, MODE_LIVE, merge as _merge, resolve
+from .state import MODE_GRACE, MODE_HANDOFF, MODE_LIVE, merge as _merge, resolve
 from .zones import ZoneInfo, async_watch_zones, list_zones, match_zone
 
 _LOGGER = logging.getLogger(__name__)
@@ -106,6 +107,9 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
         self._email_interval = email_interval
         self._live_interval = live_interval
         self._last_status = STATUS_NONE
+        self._last_drone: int | None = None
+        # Which drone of the current order is on display.
+        self._drones = DroneFollower()
         self._cached_orders: list[EmailOrder] = []
         self._last_email_fetch: datetime | None = None
         # Lifecycle state (see state.resolve): the last order we finished, and
@@ -226,6 +230,9 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
         self._finished = list(stored.get("finished_order_ids", []))
         if self._completed_order_id and self._completed_order_id not in self._finished:
             self._finished.append(self._completed_order_id)
+        # Drones that already delivered, if we stopped partway through an order.
+        if partial := stored.get("partial_order"):
+            self._drones = DroneFollower(partial["order_id"], partial["delivered"])
         # Versions before 0.9.0 saved no choice and tracked everything.
         previous = (
             stored.get("zones", [ZONES_ALL]),
@@ -240,14 +247,18 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
         """Save finished orders and the zone choice they were seen with."""
         if self._store is None:
             return
-        await self._store.async_save(
-            {
-                "delivered_order_id": self._finished[-1] if self._finished else None,
-                "finished_order_ids": self._finished,
-                "zones": self.zones,
-                "match_distance": self.match_distance,
+        record: dict[str, Any] = {
+            "delivered_order_id": self._finished[-1] if self._finished else None,
+            "finished_order_ids": self._finished,
+            "zones": self.zones,
+            "match_distance": self.match_distance,
+        }
+        if self._drones.delivered and self._drones.order_id not in self._finished:
+            record["partial_order"] = {
+                "order_id": self._drones.order_id,
+                "delivered": list(self._drones.delivered),
             }
-        )
+        await self._store.async_save(record)
 
     @staticmethod
     def merge(
@@ -393,6 +404,11 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
             else None
         )
 
+        if live is not None:
+            if settling is not None and email.order_id != settling.shown_order_id:
+                self._drones.end_hold()  # that delivery isn't on display
+            live = self._drones.follow(email.order_id, live, dt_util.utcnow())
+
         if (
             live is not None
             and live.destination_latitude is not None
@@ -408,7 +424,7 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
             unanswered = unplaced or (need_live and live is None)
             if email is not None and email.order_id != settling.shown_order_id:
                 age = order_age(email, dt_util.utcnow())
-                if live is not None and live.status == STATUS_DELIVERED:
+                if live is not None and live.all_delivered:
                     # Delivered before the choice changed: old news.
                     self._completed_order_id = email.order_id
                     await self._async_mark_finished(email.order_id)
@@ -424,6 +440,7 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
                 self._settling = None
                 await self._async_save()
 
+        previous = self.data
         decision = resolve(
             self.data,
             self._completed_order_id,
@@ -437,10 +454,18 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
         data = decision.data
         data.delivery_zone = zone_name if data.order_id is not None else None
 
-        if data.status == STATUS_DELIVERED:
+        if decision.mode == MODE_GRACE:
             await self._async_mark_finished(data.order_id)
+        elif decision.mode == MODE_HANDOFF and data is not previous:
+            await self._async_save()
 
-        if data.status != self._last_status:
+        # Two drones can land close together: the second is still a new delivery.
+        next_drone_delivered = (
+            data.status == STATUS_DELIVERED
+            and self._last_drone is not None
+            and data.drone != self._last_drone
+        )
+        if data.status != self._last_status or next_drone_delivered:
             self.hass.bus.async_fire(
                 EVENT_STATUS_CHANGED,
                 {
@@ -448,12 +473,21 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
                     "old_status": self._last_status,
                     "new_status": data.status,
                     "delivery_zone": data.delivery_zone,
+                    "drone": data.drone,
+                    "drones": data.drones,
                 },
             )
             self._last_status = data.status
+        self._last_drone = data.drone
 
         if decision.mode == MODE_LIVE:
             interval = self._live_interval
+        elif decision.mode == MODE_HANDOFF:
+            interval = self._live_interval
+            if (until := self._drones.hold_until) is not None:
+                left = (until - dt_util.utcnow()).total_seconds()
+                if left > 0:
+                    interval = max(1, left)
         elif decision.mode == MODE_GRACE:
             interval = _GRACE_POLL
         else:

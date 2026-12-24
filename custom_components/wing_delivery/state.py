@@ -9,6 +9,8 @@ Lifecycle it enforces:
   clear and that order id is marked complete.
 - A completed order's lingering receipt is ignored (no polling, entities stay
   cleared) until a *new* order id appears.
+- When an order flies on several drones, only the last delivery starts the grace
+  period; earlier ones are shown briefly while tracking carries on.
 - Transient tracking failures keep the last live snapshot rather than dropping
   back to the email's coarse "ordered" — no flapping.
 """
@@ -24,6 +26,7 @@ from .models import EmailOrder, LiveTracking, WingDeliveryData
 DELIVERED_GRACE = timedelta(minutes=5)
 
 MODE_LIVE = "live"    # a delivery is in flight -> poll fast
+MODE_HANDOFF = "handoff"  # one drone delivered, another still to come
 MODE_GRACE = "grace"  # delivered, counting down before clearing
 MODE_IDLE = "idle"    # nothing to show -> poll email slowly
 
@@ -43,6 +46,10 @@ def merge(email: EmailOrder, live: LiveTracking | None) -> WingDeliveryData:
     status = email.status
     if live is not None and live.status:
         status = live.status
+    items = email.items
+    if live is not None and (live.drones or 0) > 1:
+        # Several drones: name what this one carries, if the receipt says.
+        items = email.package_items.get(live.package_id) or items
     return WingDeliveryData(
         status=status,
         order_id=email.order_id,
@@ -51,7 +58,10 @@ def merge(email: EmailOrder, live: LiveTracking | None) -> WingDeliveryData:
         longitude=live.longitude if live else None,
         tracking_url=email.tracking_url,
         last_update=email.last_update,
-        items=email.items,
+        items=items,
+        drone=live.drone if live else None,
+        drones=live.drones if live else None,
+        more_to_come=live.more_to_come if live else False,
     )
 
 
@@ -90,6 +100,9 @@ def resolve(
         data = prev_data
     else:
         data = merge(email, live)
+
+    if data.status == STATUS_DELIVERED and data.more_to_come:
+        return Decision(data, completed_order_id, None, MODE_HANDOFF)
 
     if data.status == STATUS_DELIVERED:
         # Just delivered: start the grace countdown now.

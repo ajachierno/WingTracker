@@ -16,7 +16,7 @@ so it never fabricates data.
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
@@ -28,7 +28,7 @@ from ..const import (
     STATUS_EN_ROUTE,
     STATUS_PREPARING,
 )
-from ..models import LiveTracking
+from ..models import LiveTracking, PackageTracking
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,6 +67,10 @@ _STATE_MAP: dict[str, str] = {
 }
 
 
+# A package in one of these states isn't coming. Best-effort: not yet observed.
+_DROPPED_MARKERS = ("CANCEL", "FAIL", "RETURN", "ABORT", "REJECT")
+
+
 def _as_float(value: Any) -> float | None:
     try:
         return float(value)
@@ -80,16 +84,45 @@ def _map_state(state: Any) -> str | None:
     return _STATE_MAP.get(state.upper())
 
 
-def _eta_minutes(iso: Any) -> int | None:
-    """Minutes from now until an ISO delivery-time string; clamped to >= 0."""
+def _parse_time(iso: Any) -> datetime | None:
     if not isinstance(iso, str):
         return None
     try:
-        eta = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        when = datetime.fromisoformat(iso.replace("Z", "+00:00"))
     except ValueError:
         return None
-    delta = (eta - dt_util.utcnow()).total_seconds()
-    return max(0, round(delta / 60))
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)
+
+
+def _eta_minutes(eta: datetime | None) -> int | None:
+    """Minutes from now until the delivery time; clamped to >= 0."""
+    if eta is None:
+        return None
+    return max(0, round((eta - dt_util.utcnow()).total_seconds() / 60))
+
+
+def _is_dropped(package: dict[str, Any]) -> bool:
+    state = str(package.get("packageState") or "").upper()
+    return any(marker in state for marker in _DROPPED_MARKERS)
+
+
+def _parse_package(
+    package: dict[str, Any], package_id: str, metrics: dict[str, Any], order_state: Any
+) -> PackageTracking:
+    eta_at = _parse_time(
+        metrics.get("estimatedPackageDeliveryTime")
+        or metrics.get("packageDeliveryEstimateTime")
+        or package.get("estimatedDeliveryTime")
+    )
+    location = (metrics.get("aircraftTelemetry") or {}).get("aircraftLocation") or {}
+    return PackageTracking(
+        package_id=package_id,
+        status=_map_state(package.get("packageState")) or _map_state(order_state),
+        eta_minutes=_eta_minutes(eta_at),
+        eta_at=eta_at,
+        latitude=_as_float(location.get("latitude")),
+        longitude=_as_float(location.get("longitude")),
+    )
 
 
 def parse_tracking(payload: dict[str, Any]) -> LiveTracking:
@@ -100,41 +133,47 @@ def parse_tracking(payload: dict[str, Any]) -> LiveTracking:
       packageMetrics[id].estimatedPackageDeliveryTime (ISO) -> eta_minutes
       packageMetrics[id].aircraftTelemetry.aircraftLocation.{latitude,longitude} -> position
       destinationLatlng.{latitude,longitude} -> drop-off point (zone matching)
-    Uses the first package in the order. Missing data yields None, never guesses.
+    An order can have several packages, each on its own drone. All of them are
+    returned in `packages`; the top-level fields describe the first one.
+    Missing data yields None, never guesses.
     """
     order = payload.get("order") or {}
     packages = order.get("packages") or []
     metrics = payload.get("packageMetrics") or {}
 
-    package = packages[0] if packages else {}
-    package_id = package.get("packageId")
-    pkg_metrics = (metrics.get(package_id) if package_id else None) or {}
-    if not pkg_metrics and metrics:
-        pkg_metrics = next(iter(metrics.values()))
+    # A dropped package only matters when it was the whole order.
+    packages = [p for p in packages if not _is_dropped(p)] or packages[:1]
 
-    status = _map_state(package.get("packageState")) or _map_state(
-        order.get("orderState")
-    )
-
-    eta_iso = (
-        pkg_metrics.get("estimatedPackageDeliveryTime")
-        or pkg_metrics.get("packageDeliveryEstimateTime")
-        or package.get("estimatedDeliveryTime")
-    )
-
-    location = (pkg_metrics.get("aircraftTelemetry") or {}).get(
-        "aircraftLocation"
-    ) or {}
+    parsed: list[PackageTracking] = []
+    for index, package in enumerate(packages):
+        package_id = package.get("packageId")
+        pkg_metrics = (metrics.get(package_id) if package_id else None) or {}
+        if not pkg_metrics and metrics and len(packages) == 1:
+            pkg_metrics = next(iter(metrics.values()))
+        parsed.append(
+            _parse_package(
+                package,
+                str(package_id or index),
+                pkg_metrics,
+                order.get("orderState"),
+            )
+        )
+    if parsed:
+        first = parsed[0]
+    else:
+        pkg_metrics = next(iter(metrics.values()), {})
+        first = _parse_package({}, "", pkg_metrics, order.get("orderState"))
     destination = payload.get("destinationLatlng") or {}
 
     return LiveTracking(
-        status=status,
-        eta_minutes=_eta_minutes(eta_iso),
-        latitude=_as_float(location.get("latitude")),
-        longitude=_as_float(location.get("longitude")),
+        status=first.status,
+        eta_minutes=first.eta_minutes,
+        latitude=first.latitude,
+        longitude=first.longitude,
         updated_at=dt_util.utcnow(),
         destination_latitude=_as_float(destination.get("latitude")),
         destination_longitude=_as_float(destination.get("longitude")),
+        packages=parsed,
     )
 
 
