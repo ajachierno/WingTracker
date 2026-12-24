@@ -6,11 +6,13 @@ import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
@@ -27,7 +29,7 @@ from .models import EmailOrder, LiveTracking, WingDeliveryData
 from .providers.email_provider import EmailProvider, InvalidAuth, order_age
 from .providers.tracking_provider import TrackingProvider
 from .state import MODE_GRACE, MODE_LIVE, merge as _merge, resolve
-from .zones import async_watch_zones, list_zones, match_zone
+from .zones import ZoneInfo, async_watch_zones, list_zones, match_zone
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -40,6 +42,13 @@ STORAGE_VERSION = 1
 # assumed finished rather than shown as a fresh "ordered".
 _STALE_AFTER = timedelta(hours=1)
 
+# Zones defined in YAML are removed and re-added on a reload. Wait this long after
+# a zone change before matching orders against the new zones.
+_ZONE_SETTLE = 5  # seconds
+
+# How many finished order ids to remember.
+_MAX_FINISHED = 20
+
 
 def storage_key(entry_id: str) -> str:
     """Storage key for the per-entry record of the last delivered order."""
@@ -49,6 +58,10 @@ def storage_key(entry_id: str) -> str:
 def missing_zone_issue_id(entry_id: str) -> str:
     """Repair issue id for a chosen zone that no longer exists."""
     return f"zone_missing_{entry_id}"
+
+
+class _Unanswered(Exception):
+    """Tracking was asked where an order is going and didn't answer."""
 
 
 @dataclass(slots=True)
@@ -102,22 +115,26 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
         # The last delivered order id is saved to disk so a restart doesn't
         # replay its lingering receipt as a fresh "delivered" (which would
         # re-fire status-change events and any automations watching it).
-        self._store: Store[dict[str, str]] | None = (
+        self._store: Store[dict[str, Any]] | None = (
             Store(hass, STORAGE_VERSION, storage_key(config_entry.entry_id))
             if config_entry is not None
             else None
         )
-        self._saved_order_id: str | None = None
+        # Recently delivered order ids, oldest first. More than one, because
+        # switching zones can bring an earlier finished order back into view.
+        self._finished: list[str] = []
         # Entry settings this coordinator was built with (see __init__.py).
-        self.reload_settings: tuple[dict, dict] | None = None
+        self.reload_settings: tuple[dict, tuple[int, int]] | None = None
         # Zone filter.
         self.zones: list[str] = list(zones)
         self.match_distance = match_distance
         self._settling: _Settling | None = None
-        # Drop-off points learned from tracking, for receipts without one, and
-        # orders for which neither source has one.
+        # The zones orders are matched against; refreshed shortly after a change.
+        self._zone_infos: list[ZoneInfo] = list_zones(hass)
+        self._cancel_zone_timer: CALLBACK_TYPE | None = None
+        # Drop-off points learned from tracking, for receipts without one.
         self._destinations: dict[str | None, tuple[float, float]] = {}
-        self._unlocatable: set[str | None] = set()
+        self._warned: set[str | None] = set()
 
     @property
     def tracks_all(self) -> bool:
@@ -128,9 +145,30 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
     def async_start_watching_zones(self) -> None:
         """Follow zones being added, removed or changed until the entry unloads."""
         self.config_entry.async_on_unload(
-            async_watch_zones(self.hass, self._async_filter_changed)
+            async_watch_zones(self.hass, self._async_zones_changed)
         )
+        self.config_entry.async_on_unload(self._async_cancel_zone_timer)
         self._async_update_issue()
+
+    @callback
+    def _async_cancel_zone_timer(self) -> None:
+        if self._cancel_zone_timer is not None:
+            self._cancel_zone_timer()
+            self._cancel_zone_timer = None
+
+    @callback
+    def _async_zones_changed(self) -> None:
+        """Update the zone list now, and match orders again once zones settle."""
+        self._async_update_issue()
+        self.async_update_listeners()
+
+        @callback
+        def _settled(_now: datetime) -> None:
+            self._cancel_zone_timer = None
+            self._async_filter_changed()
+
+        self._async_cancel_zone_timer()
+        self._cancel_zone_timer = async_call_later(self.hass, _ZONE_SETTLE, _settled)
 
     @callback
     def async_set_zones(self, zones: Sequence[str], match_distance: int) -> None:
@@ -148,6 +186,7 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
         else:
             shown = self.data.order_id if self.data else None
         self._settling = _Settling(shown)
+        self._zone_infos = list_zones(self.hass)
         self._async_update_issue()
         self.async_update_listeners()
         self.config_entry.async_create_task(
@@ -180,9 +219,35 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
         if self._store is None:
             return
         stored = await self._store.async_load()
-        if stored:
-            self._saved_order_id = stored.get("delivered_order_id")
-            self._completed_order_id = self._saved_order_id
+        if stored is None:
+            await self._async_save()
+            return
+        self._completed_order_id = stored.get("delivered_order_id")
+        self._finished = list(stored.get("finished_order_ids", []))
+        if self._completed_order_id and self._completed_order_id not in self._finished:
+            self._finished.append(self._completed_order_id)
+        # Versions before 0.9.0 saved no choice and tracked everything.
+        previous = (
+            stored.get("zones", [ZONES_ALL]),
+            stored.get("match_distance", DEFAULT_MATCH_DISTANCE),
+        )
+        if previous != (self.zones, self.match_distance):
+            self._settling = _Settling(None)
+        elif "zones" not in stored:
+            await self._async_save()
+
+    async def _async_save(self) -> None:
+        """Save finished orders and the zone choice they were seen with."""
+        if self._store is None:
+            return
+        await self._store.async_save(
+            {
+                "delivered_order_id": self._finished[-1] if self._finished else None,
+                "finished_order_ids": self._finished,
+                "zones": self.zones,
+                "match_distance": self.match_distance,
+            }
+        )
 
     @staticmethod
     def merge(
@@ -212,19 +277,22 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
         return self._cached_orders
 
     async def _async_location(self, order: EmailOrder) -> tuple[float, float] | None:
-        """Where an order is going: from the receipt, else from tracking."""
+        """Where an order is going: from the receipt, else from tracking.
+
+        Raises _Unanswered when tracking had to be asked and didn't answer.
+        """
         if order.latitude is not None and order.longitude is not None:
             return order.latitude, order.longitude
         if order.order_id in self._destinations:
             return self._destinations[order.order_id]
-        if self.tracks_all or order.order_id in self._unlocatable:
+        if self.tracks_all:
             return None
         if order.tracking_token:
             live = await self._tracking.async_fetch(
                 order.tracking_url, order.tracking_token
             )
             if live is None:
-                return None  # no answer this time; ask again on the next update
+                raise _Unanswered
             if (
                 live.destination_latitude is not None
                 and live.destination_longitude is not None
@@ -232,40 +300,50 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
                 location = (live.destination_latitude, live.destination_longitude)
                 self._destinations[order.order_id] = location
                 return location
-        self._unlocatable.add(order.order_id)
-        _LOGGER.warning(
-            "Wing order %s has no delivery location, so it can't be matched to a"
-            " zone and is ignored. Choose All addresses to track it",
-            order.order_id,
-        )
+        if order.order_id not in self._warned:
+            self._warned.add(order.order_id)
+            _LOGGER.warning(
+                "Wing order %s has no delivery location, so it can't be matched to"
+                " a zone and is ignored. Choose All addresses to track it",
+                order.order_id,
+            )
         return None
 
     async def _async_pick(
         self, orders: list[EmailOrder]
-    ) -> tuple[EmailOrder | None, str | None]:
-        """The newest order this setup tracks, and the name of its zone."""
-        zones = list_zones(self.hass)
+    ) -> tuple[EmailOrder | None, str | None, bool]:
+        """The newest order this setup tracks and the name of its zone.
+
+        The last value is True when an order couldn't be placed because tracking
+        didn't answer.
+        """
+        zones = self._zone_infos
         if not self.tracks_all:
             zones = [zone for zone in zones if zone.entity_id in self.zones]
             if not zones:
-                return None, None
+                return None, None, False
+        unanswered = False
         for order in orders:
-            location = await self._async_location(order)
+            try:
+                location = await self._async_location(order)
+            except _Unanswered:
+                unanswered = True
+                continue
             zone = (
                 match_zone(zones, *location, self.match_distance) if location else None
             )
             if zone is not None:
-                return order, zone.name
+                return order, zone.name, unanswered
             if self.tracks_all:
-                return order, None
-        return None, None
+                return order, None, unanswered
+        return None, None, unanswered
 
-    async def _async_save_delivered(self, order_id: str | None) -> None:
-        """Remember a finished order across restarts."""
-        if self._store is None or order_id in (None, self._saved_order_id):
+    async def _async_mark_finished(self, order_id: str | None) -> None:
+        """Remember a delivered order, also across restarts."""
+        if order_id is None or order_id in self._finished:
             return
-        self._saved_order_id = order_id
-        await self._store.async_save({"delivered_order_id": order_id})
+        self._finished = [*self._finished, order_id][-_MAX_FINISHED:]
+        await self._async_save()
 
     async def _async_update_data(self) -> WingDeliveryData:
         try:
@@ -279,14 +357,14 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
         except (imaplib.IMAP4.error, OSError) as err:
             # First-ever fetch failing means setup can't validate -> surface it.
             # A later transient hiccup must NOT flap entities to "unavailable":
-            # keep the last state instead.
+            # carry on with the orders already known.
             if self.data is None:
                 raise UpdateFailed(f"Error fetching Wing email: {err}") from err
-            _LOGGER.debug("Wing email fetch failed; keeping last state: %s", err)
-            return self.data
+            _LOGGER.debug("Wing email fetch failed; using the last orders: %s", err)
+            orders = self._cached_orders
 
         settling = self._settling
-        email, zone_name = await self._async_pick(orders)
+        email, zone_name, unplaced = await self._async_pick(orders)
 
         # Only hit the tracking API for a current order that isn't already
         # delivered (in its grace countdown) — a completed/delivered order is
@@ -297,6 +375,12 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
             and email is not None
             and self.data.order_id == email.order_id
         )
+        if (
+            email is not None
+            and email.order_id in self._finished
+            and not in_grace_same_order
+        ):
+            self._completed_order_id = email.order_id
         need_live = (
             email is not None
             and email.order_id != self._completed_order_id
@@ -309,21 +393,36 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
             else None
         )
 
+        if (
+            live is not None
+            and live.destination_latitude is not None
+            and live.destination_longitude is not None
+            and zone_name is None
+        ):
+            destination = (live.destination_latitude, live.destination_longitude)
+            self._destinations[email.order_id] = destination
+            if zone := match_zone(self._zone_infos, *destination, self.match_distance):
+                zone_name = zone.name
+
         if settling is not None:
-            unanswered = need_live and live is None
+            unanswered = unplaced or (need_live and live is None)
             if email is not None and email.order_id != settling.shown_order_id:
                 age = order_age(email, dt_util.utcnow())
                 if live is not None and live.status == STATUS_DELIVERED:
                     # Delivered before the choice changed: old news.
                     self._completed_order_id = email.order_id
-                    await self._async_save_delivered(email.order_id)
+                    await self._async_mark_finished(email.order_id)
                     email = live = None
                 elif unanswered and age is not None and age > _STALE_AFTER:
                     email = None
-            # Finished, unless tracking hasn't answered yet or the choice changed
+                else:
+                    # On display from here on, so its delivery is news.
+                    settling.shown_order_id = email.order_id
+            # Done, unless tracking hasn't answered yet or the choice changed
             # again while this update was running.
             if self._settling is settling and not unanswered:
                 self._settling = None
+                await self._async_save()
 
         decision = resolve(
             self.data,
@@ -339,7 +438,7 @@ class WingDeliveryCoordinator(DataUpdateCoordinator[WingDeliveryData]):
         data.delivery_zone = zone_name if data.order_id is not None else None
 
         if data.status == STATUS_DELIVERED:
-            await self._async_save_delivered(data.order_id)
+            await self._async_mark_finished(data.order_id)
 
         if data.status != self._last_status:
             self.hass.bus.async_fire(

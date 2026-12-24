@@ -46,14 +46,28 @@ def _zone_options(entry: ConfigEntry) -> tuple[list[str], int]:
     )
 
 
-def _reload_settings(entry: ConfigEntry) -> tuple[dict, dict]:
+def _intervals(entry: ConfigEntry) -> tuple[int, int]:
+    """Email and live intervals in effect; options override data."""
+    # The email interval falls back to the legacy single "scan_interval" for
+    # entries created before the split.
+    return (
+        entry.options.get(
+            CONF_EMAIL_INTERVAL,
+            entry.data.get(
+                CONF_EMAIL_INTERVAL,
+                entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_EMAIL_INTERVAL),
+            ),
+        ),
+        entry.options.get(
+            CONF_LIVE_INTERVAL,
+            entry.data.get(CONF_LIVE_INTERVAL, DEFAULT_LIVE_INTERVAL),
+        ),
+    )
+
+
+def _reload_settings(entry: ConfigEntry) -> tuple[dict, tuple[int, int]]:
     """Everything that needs a reload when it changes (all but the zone choice)."""
-    options = {
-        key: value
-        for key, value in entry.options.items()
-        if key not in (CONF_ZONES, CONF_MATCH_DISTANCE)
-    }
-    return dict(entry.data), options
+    return dict(entry.data), _intervals(entry)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -67,19 +81,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         sender=entry.data[CONF_SENDER],
     )
     tracking_provider = TrackingProvider(async_get_clientsession(hass))
-    # email interval falls back to the legacy single "scan_interval" for entries
-    # created before the split; options override data.
-    email_interval = entry.options.get(
-        CONF_EMAIL_INTERVAL,
-        entry.data.get(
-            CONF_EMAIL_INTERVAL,
-            entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_EMAIL_INTERVAL),
-        ),
-    )
-    live_interval = entry.options.get(
-        CONF_LIVE_INTERVAL,
-        entry.data.get(CONF_LIVE_INTERVAL, DEFAULT_LIVE_INTERVAL),
-    )
+    email_interval, live_interval = _intervals(entry)
     zones, match_distance = _zone_options(entry)
     coordinator = WingDeliveryCoordinator(
         hass,
@@ -92,8 +94,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         match_distance,
     )
     coordinator.reload_settings = _reload_settings(entry)
-    await coordinator.async_config_entry_first_refresh()
     coordinator.async_start_watching_zones()
+    await coordinator.async_config_entry_first_refresh()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)

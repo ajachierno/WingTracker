@@ -296,7 +296,12 @@ async def test_restart_does_not_replay_delivered_order(hass, freezer, hass_stora
     await first.async_refresh()
     await hass.async_block_till_done()
     assert first.data.status == STATUS_DELIVERED
-    assert hass_storage[storage_key("wing1")]["data"] == {"delivered_order_id": "A1"}
+    assert hass_storage[storage_key("wing1")]["data"] == {
+        "delivered_order_id": "A1",
+        "finished_order_ids": ["A1"],
+        "zones": ["all"],
+        "match_distance": 150,
+    }
 
     # "Restart": a fresh coordinator sees the same receipt and live feed.
     events = []

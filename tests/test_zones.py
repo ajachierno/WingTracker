@@ -3,7 +3,10 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import (
+    MockConfigEntry,
+    async_fire_time_changed,
+)
 
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
 from homeassistant.helpers import device_registry as dr, issue_registry as ir
@@ -90,6 +93,7 @@ async def wing(hass):
     class Wing:
         orders: list = []
         tracking: dict = {}
+        mailbox_down = False
         events: list = []
         entry = None
 
@@ -121,6 +125,9 @@ async def wing(hass):
 
         async def settle(self):
             await hass.async_block_till_done()
+            # Let the pause after a zone change pass.
+            async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6))
+            await hass.async_block_till_done()
             # Don't wait out the refresh debouncer's cooldown.
             await self.coordinator.async_refresh()
             await hass.async_block_till_done()
@@ -138,6 +145,8 @@ async def wing(hass):
     hass.bus.async_listen(EVENT_STATUS_CHANGED, lambda e: fake.events.append(e.data))
 
     async def _orders(self, hass):
+        if fake.mailbox_down:
+            raise OSError("mailbox down")
         return list(fake.orders)
 
     async def _track(self, url, token):
@@ -356,6 +365,7 @@ async def test_people_moving_between_zones_changes_nothing(hass, wing):
     add_zone(hass, "zone.home", "Home", HOME, state="2", persons=["person.a"])
     await hass.async_block_till_done()
     assert wing.coordinator._settling is None
+    assert wing.coordinator._cancel_zone_timer is None
 
 
 async def test_removed_zone_never_becomes_all_and_raises_repair(hass, wing):
@@ -367,7 +377,7 @@ async def test_removed_zone_never_becomes_all_and_raises_repair(hass, wing):
     hass.states.async_remove("zone.cabin")
     wing.orders = [make_order("HOME1", HOME)]
     wing.tracking = {"HOME1": live(STATUS_EN_ROUTE)}
-    await hass.async_block_till_done()
+    await wing.settle()
     await wing.refresh()
     assert issues.async_get_issue(DOMAIN, issue_id) is not None
     assert hass.states.get(SELECT).state == "unknown"
@@ -450,7 +460,7 @@ async def test_configure_form_saves_zones_and_distance(hass, wing):
     assert wing.entry.options[CONF_ZONES] == ["all"]
     await hass.async_block_till_done()
     assert wing.coordinator.match_distance == 300
-    assert wing.coordinator is not before  # the intervals are new options: reload
+    assert wing.coordinator is before  # same intervals: applied without a reload
 
 
 async def test_other_option_and_password_changes_still_reload(hass, wing):
@@ -468,3 +478,136 @@ async def test_other_option_and_password_changes_still_reload(hass, wing):
     )
     await hass.async_block_till_done()
     assert wing.coordinator is not before
+
+
+# --- never replaying, never losing a delivery -------------------------------
+
+
+async def _configure(hass, wing, zones, email_interval=120):
+    result = await hass.config_entries.options.async_init(wing.entry.entry_id)
+    await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_ZONES: zones, CONF_MATCH_DISTANCE: 150,
+            CONF_EMAIL_INTERVAL: email_interval, CONF_LIVE_INTERVAL: 20,
+        },
+    )
+    await wing.settle()
+
+
+@pytest.mark.parametrize("email_interval", [120, 300])
+async def test_configure_does_not_replay(hass, wing, email_interval):
+    """300 changes an interval too, which reloads the integration."""
+    wing.orders = [make_order("CABIN1", CABIN, age=timedelta(hours=3))]
+    wing.tracking = {"CABIN1": live(STATUS_DELIVERED)}
+    await wing.setup(["zone.home"])
+    await _configure(hass, wing, ["zone.cabin"], email_interval)
+    await wing.refresh()
+    assert wing.shown() == (STATUS_NONE, None, None)
+    assert wing.events == []
+
+
+async def test_earlier_finished_order_stays_finished(hass, wing):
+    """Finish one order at each address, then switch with tracking down."""
+    wing.orders = [make_order("HOME1", HOME)]
+    wing.tracking = {"HOME1": live(STATUS_DELIVERED)}
+    await wing.setup()
+    wing.orders.insert(0, make_order("CABIN1", CABIN))
+    wing.tracking["CABIN1"] = live(STATUS_DELIVERED)
+    await wing.refresh()
+    assert wing.shown()[:2] == (STATUS_DELIVERED, "CABIN1")
+    wing.events.clear()
+
+    wing.tracking = {}
+    await wing.choose("Home")
+    assert await hass.config_entries.async_reload(wing.entry.entry_id)
+    await hass.async_block_till_done()
+    wing.tracking = {"HOME1": live(STATUS_DELIVERED), "CABIN1": live(STATUS_DELIVERED)}
+    await wing.refresh()
+    assert wing.shown() == (STATUS_NONE, None, None)
+    assert STATUS_DELIVERED not in [e["new_status"] for e in wing.events]
+
+
+async def test_upgrade_from_older_version_keeps_finished_order(
+    hass, wing, hass_storage
+):
+    wing.orders = [make_order("HOME1", HOME)]
+    wing.tracking = {"HOME1": live(STATUS_DELIVERED)}
+    entry = MockConfigEntry(domain=DOMAIN, data=ENTRY_DATA, entry_id="old")
+    hass_storage["wing_delivery.old"] = {
+        "version": 1, "minor_version": 1, "key": "wing_delivery.old",
+        "data": {"delivered_order_id": "HOME1"},
+    }
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup("old")
+    await hass.async_block_till_done()
+    wing.entry = entry
+    assert wing.shown() == (STATUS_NONE, None, None)
+    assert wing.events == []
+
+
+async def test_yaml_zone_reload_during_delivery_is_invisible(hass, wing):
+    wing.orders = [make_order("CABIN1", CABIN)]
+    wing.tracking = {"CABIN1": live(STATUS_EN_ROUTE)}
+    await wing.setup(["zone.cabin"])
+    wing.events.clear()
+
+    hass.states.async_remove("zone.cabin")
+    await hass.async_block_till_done()
+    await wing.refresh()  # a regular update lands while the zone is missing
+    add_zone(hass, "zone.cabin", "Cabin", CABIN)
+    await wing.settle()
+    assert wing.shown() == (STATUS_EN_ROUTE, "CABIN1", "Cabin")
+    assert wing.events == []
+
+    wing.tracking = {"CABIN1": live(STATUS_DELIVERED)}
+    await wing.refresh()
+    assert [e["new_status"] for e in wing.events] == [STATUS_DELIVERED]
+
+
+async def test_missed_location_answer_after_switch_does_not_replay(hass, wing):
+    wing.orders = [make_order("CABIN1", age=timedelta(hours=3))]
+    await wing.setup(["zone.home"])
+    await wing.choose("Cabin")  # tracking isn't answering
+    wing.tracking = {"CABIN1": live(STATUS_DELIVERED, CABIN)}
+    await wing.refresh()
+    assert wing.shown() == (STATUS_NONE, None, None)
+    assert wing.events == []
+
+
+async def test_delivery_counts_when_tracking_was_down_after_switch(hass, wing):
+    wing.orders = [make_order("CABIN1", CABIN)]
+    await wing.setup(["zone.home"])
+    await wing.choose("Cabin")
+    assert wing.shown() == (STATUS_ORDERED, "CABIN1", "Cabin")
+    wing.tracking = {"CABIN1": live(STATUS_DELIVERED)}
+    await wing.refresh()
+    assert wing.shown() == (STATUS_DELIVERED, "CABIN1", "Cabin")
+
+
+async def test_switch_applies_while_mailbox_is_down(hass, wing):
+    wing.orders = [make_order("HOME1", HOME)]
+    wing.tracking = {"HOME1": live(STATUS_EN_ROUTE)}
+    await wing.setup(["zone.home"])
+    wing.mailbox_down = True
+    wing.coordinator._last_email_fetch = None
+    await wing.choose("Cabin")
+    assert wing.shown() == (STATUS_NONE, None, None)
+
+
+async def test_location_that_arrives_late_is_used(hass, wing):
+    wing.orders = [make_order("HOME1")]
+    wing.tracking = {"HOME1": live(STATUS_EN_ROUTE)}
+    await wing.setup(["zone.home"])
+    assert wing.shown() == (STATUS_NONE, None, None)
+    wing.tracking = {"HOME1": live(STATUS_EN_ROUTE, HOME)}
+    await wing.refresh()
+    assert wing.shown() == (STATUS_EN_ROUTE, "HOME1", "Home")
+
+
+async def test_all_names_the_zone_from_tracking(hass, wing):
+    wing.orders = [make_order("CABIN1")]
+    wing.tracking = {"CABIN1": live(STATUS_EN_ROUTE, CABIN)}
+    await wing.setup()
+    assert wing.shown() == (STATUS_EN_ROUTE, "CABIN1", "Cabin")
+    assert wing.events[0]["delivery_zone"] == "Cabin"
