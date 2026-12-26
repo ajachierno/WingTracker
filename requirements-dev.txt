@@ -4,3 +4,7 @@ pytest-homeassistant-custom-component==0.13.348
 # Transitive dep of the plugin above; pinned because tests/conftest.py's
 # Windows socket shim depends on pytest-socket's internal API.
 pytest-socket==0.8.0
+# Transitive dep of Home Assistant; pinned to the version 2026.7.4 ships with.
+# habluetooth 10 dropped a function the test plugin patches, so every test
+# errored at setup when pip picked the newest release.
+habluetooth==6.26.5
