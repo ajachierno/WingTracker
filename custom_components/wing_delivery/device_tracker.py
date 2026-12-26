@@ -9,6 +9,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import WingDeliveryCoordinator
+from .entity import service_device
 
 # Map markers render an image (entity_picture) or fall back to the name's
 # initials ("WD"). Point at the integration's own icon so the marker shows the
@@ -38,6 +39,7 @@ class WingDroneTracker(
     def __init__(self, coordinator, entry_id: str) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{entry_id}_drone"
+        self._attr_device_info = service_device(entry_id)
 
     @property
     def source_type(self) -> SourceType:

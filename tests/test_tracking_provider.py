@@ -112,3 +112,11 @@ async def test_async_fetch_returns_none_without_token():
 async def test_async_fetch_returns_none_without_session():
     provider = TrackingProvider(session=None)
     assert await provider.async_fetch("u", "abc123") is None
+
+
+def test_parse_tracking_reads_destination():
+    live = parse_tracking(
+        {"destinationLatlng": {"latitude": 30.0, "longitude": -95.1}}
+    )
+    assert (live.destination_latitude, live.destination_longitude) == (30.0, -95.1)
+    assert parse_tracking({}).destination_latitude is None

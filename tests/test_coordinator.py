@@ -49,8 +49,8 @@ class _FakeEmail:
     def __init__(self, order):
         self._order = order
 
-    async def async_fetch_latest(self, hass):
-        return self._order
+    async def async_fetch_recent(self, hass):
+        return [self._order]
 
 
 class _FakeTracking:
@@ -86,7 +86,7 @@ async def test_update_wraps_email_error_as_update_failed(hass):
     from homeassistant.helpers.update_coordinator import UpdateFailed
 
     class _BoomEmail:
-        async def async_fetch_latest(self, hass):
+        async def async_fetch_recent(self, hass):
             raise OSError("imap down")
 
     coord = WingDeliveryCoordinator(hass, None, _BoomEmail(), _FakeTracking(), 60, 20)
@@ -99,9 +99,9 @@ class _CountingEmail:
         self._order = order
         self.calls = 0
 
-    async def async_fetch_latest(self, hass):
+    async def async_fetch_recent(self, hass):
         self.calls += 1
-        return self._order
+        return [self._order]
 
 
 class _CountingTracking:
@@ -208,10 +208,10 @@ async def test_transient_email_error_keeps_last_state(hass, freezer):
         def __init__(self):
             self.fail = False
 
-        async def async_fetch_latest(self, hass):
+        async def async_fetch_recent(self, hass):
             if self.fail:
                 raise OSError("imap blip")
-            return order
+            return [order]
 
     email = _FlakyEmail()
     live = LiveTracking(
@@ -252,10 +252,10 @@ async def test_rejected_password_raises_auth_failed_even_with_state(hass, freeze
         def __init__(self):
             self.revoked = False
 
-        async def async_fetch_latest(self, hass):
+        async def async_fetch_recent(self, hass):
             if self.revoked:
                 raise InvalidAuth("AUTHENTICATIONFAILED")
-            return order
+            return [order]
 
     email = _RevokedEmail()
     coord = WingDeliveryCoordinator(
@@ -296,7 +296,12 @@ async def test_restart_does_not_replay_delivered_order(hass, freezer, hass_stora
     await first.async_refresh()
     await hass.async_block_till_done()
     assert first.data.status == STATUS_DELIVERED
-    assert hass_storage[storage_key("wing1")]["data"] == {"delivered_order_id": "A1"}
+    assert hass_storage[storage_key("wing1")]["data"] == {
+        "delivered_order_id": "A1",
+        "finished_order_ids": ["A1"],
+        "zones": ["all"],
+        "match_distance": 150,
+    }
 
     # "Restart": a fresh coordinator sees the same receipt and live feed.
     events = []

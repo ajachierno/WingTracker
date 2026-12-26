@@ -13,6 +13,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import WingDeliveryCoordinator
+from .entity import service_device
 
 
 async def async_setup_entry(
@@ -35,6 +36,7 @@ class _BaseEntity(CoordinatorEntity[WingDeliveryCoordinator]):
     ) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{entry_id}_{key}"
+        self._attr_device_info = service_device(entry_id)
 
 
 class WingStatusSensor(_BaseEntity, SensorEntity):
@@ -55,6 +57,9 @@ class WingStatusSensor(_BaseEntity, SensorEntity):
             "order_id": data.order_id,
             "items": data.items,
             "last_update": data.last_update,
+            "delivery_zone": data.delivery_zone,
+            "drone": data.drone,
+            "drones": data.drones,
         }
 
 
